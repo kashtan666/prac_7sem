@@ -1,0 +1,310 @@
+ПРИЛОЖЕНИЕ А
+Листинг исходного кода программы
+
+import os
+import sys
+import json
+import csv
+import numpy as np
+from scipy.signal import butter, filtfilt, hilbert, spectrogram
+import matplotlib.pyplot as plt
+
+print("PYTHON:", sys.executable)
+
+# ===== НАСТРОЙКИ ПУТЕЙ И КЛАССОВ =====
+DATA_ROOT = r"C:\Users\ALFA\UAV-Realistic-Fault-Dataset-main\Dataset"
+
+CLASS_NORMAL = "0"   # нормальные полеты
+CLASS_FAULTY = "2"   # полеты с поврежденными пропеллерами
+ALL_CLASSES = ["0", "1", "2", "3", "4"]  # все классы датасета[web:1]
+
+# Базовые настройки обработки
+F_LOW_DESIRED = 5.0     # желаемая нижняя граница фильтра, Гц
+F_HIGH_DESIRED = 150.0  # желаемая верхняя граница (будет автоматически подрезана до FS/2)
+WIN_SEC = 1.0           # длительность окна, с
+OVERLAP = 0.5           # перекрытие окон (0..1)
+
+# Попытка подключить PyEMD (для настоящего EMD)
+try:
+    from PyEMD import EMD  # pip install EMD-signal
+    USE_REAL_EMD = True
+    print("PyEMD найден, используем реальное EMD.")
+except ImportError:
+    EMD = None
+    USE_REAL_EMD = False
+    print("PyEMD не найден, используем заглушку EMD (одна мода = сигнал).")
+
+
+# ===== ЗАГРУЗКА ДАННЫХ =====
+def load_sensorcombined_jsonl(mission_dir):
+    """Читает SensorCombined.jsonl и возвращает t, acc, gyro."""
+    if not os.path.isdir(mission_dir):
+        raise FileNotFoundError(f"Нет директории миссии: {mission_dir}")
+
+    fname = None
+    for f in os.listdir(mission_dir):
+        if "SensorCombined" in f and f.endswith(".jsonl"):
+            fname = f
+            break
+    if fname is None:
+        raise FileNotFoundError(f"SensorCombined*.jsonl не найден в {mission_dir}")
+
+    full_path = os.path.join(mission_dir, fname)
+
+    t_list, acc_list, gyro_list = [], [], []
+
+    with open(full_path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            msg = json.loads(line)
+
+            ts = msg.get("timestamp", None)
+            gyro = msg.get("gyro_rad", None)
+            acc = msg.get("accelerometer_m_s2", None)
+            if ts is None or gyro is None or acc is None:
+                continue
+            if len(gyro) != 3 or len(acc) != 3:
+                continue
+
+            t_list.append(ts)
+            acc_list.append(acc)
+            gyro_list.append(gyro)
+
+    if not t_list:
+        raise RuntimeError(f"Не удалось извлечь данные из {full_path}")
+
+    t = np.array(t_list, dtype=float)
+    acc = np.array(acc_list, dtype=float)
+    gyro = np.array(gyro_list, dtype=float)
+    return t, acc, gyro
+
+
+# ===== ОЦЕНКА ЧАСТОТЫ ДИСКРЕТИЗАЦИИ =====
+def estimate_fs_from_timestamp(t):
+    """Оценивает частоту дискретизации FS из timestamp в микросекундах."""
+    t_sec = (t - t[0]) / 1e6
+    dt = np.diff(t_sec)
+    dt = dt[dt > 0]
+    if len(dt) == 0:
+        raise RuntimeError("Невозможно оценить FS: нет положительных интервалов времени.")
+    dt_med = np.median(dt)
+    fs = 1.0 / dt_med
+    print(f"Оценка FS по timestamp: {fs:.2f} Гц")
+    return fs
+
+
+def timestamps_to_seconds(t):
+    """Перевод timestamp в секунды от начала миссии."""
+    return (t - t[0]) / 1e6
+
+
+# ===== ПРЕДОБРАБОТКА СИГНАЛА =====
+def bandpass_filter_stable(x, fs, f_low_desired, f_high_desired, order=4):
+    """
+    Устойчивый полосовой фильтр:
+    - автоматически подрезает верхнюю границу до 0.9*Nyquist;
+    - если диапазон некорректен, возвращает сигнал без фильтра.
+    """
+    nyq = 0.5 * fs
+    if nyq <= 0:
+        return x.copy()
+
+    f_low = max(0.1, f_low_desired)
+    f_high = min(f_high_desired, nyq * 0.9)
+
+    if f_high <= f_low or f_high <= 0:
+        return x.copy()
+
+    Wn = [f_low / nyq, f_high / nyq]
+    if not (0 < Wn[0] < 1 and 0 < Wn[1] < 1 and Wn[0] < Wn[1]):
+        return x.copy()
+
+    b, a = butter(order, Wn, btype="band")
+    return filtfilt(b, a, x)
+
+
+def normalize(x):
+    mu = np.mean(x)
+    sigma = np.std(x)
+    if sigma == 0:
+        sigma = 1.0
+    return (x - mu) / sigma
+
+
+def window_signal(x, fs, win_sec=1.0, overlap=0.5):
+    win_len = max(1, int(win_sec * fs))
+    step = int(win_len * (1 - overlap))
+    if step <= 0:
+        step = win_len
+    windows, idx = [], []
+    i, n = 0, len(x)
+    while i + win_len <= n:
+        windows.append(x[i:i + win_len])
+        idx.append((i, i + win_len))
+        i += step
+    return windows, idx
+
+
+# ===== EMD + ГИЛЬБЕРТ =====
+def compute_emd_hilbert(x, fs, max_imf=3):
+    if USE_REAL_EMD and EMD is not None:
+        emd = EMD()
+        imfs = emd.emd(x)
+        if max_imf is not None:
+            imfs = imfs[:max_imf]
+    else:
+        imfs = [x.copy()]
+
+    result = []
+    for imf in imfs:
+        analytic = hilbert(imf)
+        amp = np.abs(analytic)
+        phase = np.unwrap(np.angle(analytic))
+        inst_freq = np.diff(phase) * fs / (2 * np.pi)
+        if len(inst_freq) == 0:
+            inst_freq = np.zeros_like(imf)
+        else:
+            inst_freq = np.concatenate([inst_freq, [inst_freq[-1]]])
+        result.append({"imf": imf, "amp": amp, "freq": inst_freq})
+    return result
+
+
+def extract_features(emd_hht_result):
+    feats = []
+    for comp in emd_hht_result:
+        imf = comp["imf"]
+        amp = comp["amp"]
+        freq = comp["freq"]
+        energy = np.mean(imf ** 2)
+        amp_mean = np.mean(amp)
+        amp_std = np.std(amp)
+        freq_mean = np.mean(freq)
+        freq_std = np.std(freq)
+        feats.extend([energy, amp_mean, amp_std, freq_mean, freq_std])
+    return np.array(feats)
+
+
+# ===== ПОРОГИ И ДЕТЕКТОР =====
+def fit_thresholds(features_normal, q=0.99):
+    mu = np.mean(features_normal, axis=0)
+    high = np.quantile(features_normal, q, axis=0)
+    return {"mu": mu, "high": high}
+
+
+def detect_fault(features_test, thresholds):
+    mu = thresholds["mu"]
+    high = thresholds["high"]
+    diff = np.abs(features_test - mu)
+    flags = (features_test > high) | (diff > (high - mu))
+    labels = flags.sum(axis=1) > 1
+    return labels
+
+
+# ===== ОБХОД МИССИЙ =====
+def list_missions(class_name):
+    class_dir = os.path.join(DATA_ROOT, class_name)
+    missions = []
+    for d in sorted(os.listdir(class_dir)):
+        full = os.path.join(class_dir, d)
+        if os.path.isdir(full):
+            missions.append(full)
+    return missions
+
+
+# ===== ОБРАБОТКА ОДНОЙ МИССИИ =====
+def process_mission(mdir, fs):
+    t, acc, gyro = load_sensorcombined_jsonl(mdir)
+    a_mag = np.linalg.norm(acc, axis=1)
+    x = bandpass_filter_stable(a_mag, fs, F_LOW_DESIRED, F_HIGH_DESIRED)
+    x = normalize(x)
+    windows, idx = window_signal(x, fs, win_sec=WIN_SEC, overlap=OVERLAP)
+
+    feats_all = []
+    for w in windows:
+        emd_hht = compute_emd_hilbert(w, fs)
+        feats = extract_features(emd_hht)
+        feats_all.append(feats)
+    feats_all = np.vstack(feats_all)
+    return t, a_mag, feats_all, idx
+
+
+def save_results_to_csv(filename, mission_path, cls, t, idx, feats, labels):
+    os.makedirs(os.path.dirname(filename), exist_ok=True)
+    with open(filename, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f, delimiter=";")
+        header = ["mission", "class", "window_index", "start_idx", "end_idx",
+                  "t_start", "t_end", "fault_flag"]
+        header += [f"feat_{i}" for i in range(feats.shape[1])]
+        writer.writerow(header)
+        for w_idx, ((i_start, i_end), lab, feat_vec) in enumerate(zip(idx, labels, feats)):
+            t_start = t[i_start]
+            t_end = t[i_end - 1]
+            row = [mission_path, cls, w_idx, i_start, i_end, t_start, t_end, int(lab)]
+            row += list(feat_vec)
+            writer.writerow(row)
+
+
+# ===== ВИЗУАЛИЗАЦИЯ ВИБРАЦИЙ И СПЕКТРОГРАММ В ФАЙЛ =====
+def plot_vibration_and_spectrogram_to_file(t_sec, a_mag, fs, title_prefix, out_path):
+    """
+    Рисует график модуля ускорения и спектрограмму и сохраняет в PNG.[web:47]
+    """
+    f, t_spec, Sxx = spectrogram(a_mag, fs=fs, nperseg=256, noverlap=128)
+
+    plt.figure(figsize=(10, 6))
+
+    plt.subplot(2, 1, 1)
+    plt.plot(t_sec, a_mag)
+    plt.xlabel("Время, с")
+    plt.ylabel("Модуль ускорения")
+    plt.title(f"{title_prefix}: вибрации (модуль ускорения)")
+    plt.grid(True)
+
+    plt.subplot(2, 1, 2)
+    plt.pcolormesh(t_spec, f, 10 * np.log10(Sxx + 1e-12), shading="gouraud")
+    plt.xlabel("Время, с")
+    plt.ylabel("Частота, Гц")
+    plt.title(f"{title_prefix}: спектрограмма")
+    plt.colorbar(label="Мощность, дБ")
+    plt.tight_layout()
+
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    plt.savefig(out_path, dpi=200)
+    plt.close()
+
+
+# ===== MAIN =====
+def main():
+    # 1. Оценка FS по первой нормальной миссии
+    normal_missions = list_missions(CLASS_NORMAL)
+    if not normal_missions:
+        print("Нет нормальных миссий, выходим.")
+        return
+
+    t0, acc0, gyro0 = load_sensorcombined_jsonl(normal_missions[0])
+    fs = estimate_fs_from_timestamp(t0)
+
+    # 2. Для каждого класса 0–4 берём первую миссию и рисуем график
+    for cls in ALL_CLASSES:
+        missions = list_missions(cls)
+        if not missions:
+            print(f"Класс {cls}: миссий нет.")
+            continue
+
+        mdir = missions[0]
+        print(f"[ANALYSIS] Класс {cls}, миссия {mdir}")
+
+        t, acc, gyro = load_sensorcombined_jsonl(mdir)
+        t_sec = timestamps_to_seconds(t)
+        a_mag = np.linalg.norm(acc, axis=1)
+
+        title = f"Класс {cls}"
+        out_path = os.path.join("plots", f"class_{cls}.png")
+        plot_vibration_and_spectrogram_to_file(t_sec, a_mag, fs, title, out_path)
+        print(f"  График для класса {cls} сохранён в {out_path}")
+
+
+if __name__ == "__main__":
+    main()
